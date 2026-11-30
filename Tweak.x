@@ -241,9 +241,9 @@ static id DDMSafeIvarValue(id obj, const char *name) {
     %orig;
     // _materialView (SBHomeScreenMaterialView).backgroundView (SBDarkeningImageView)
     id mv = DDMSafeIvarValue(self, "_materialView");
-    if ([mv isKindOfClass:[SBHomeScreenMaterialView class]]) {
-        UIView *dark = [mv backgroundView];
-        if ([dark isKindOfClass:[SBDarkeningImageView class]]) {
+    if ([mv isKindOfClass:%c(SBHomeScreenMaterialView)]) {
+        UIView *dark = ((UIView *(*)(id, SEL))objc_msgSend)(mv, @selector(backgroundView));
+        if ([dark isKindOfClass:%c(SBDarkeningImageView)]) {
             objc_setAssociatedObject(dark, &kDDMIsSearchDarkeningKey, @(YES),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             // 初始化阶段 setBrightness: 可能早于标记调用而漏掉。
