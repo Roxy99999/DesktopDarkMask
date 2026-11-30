@@ -20,7 +20,7 @@
 | 后台切换器（多任务卡片） | `SBFluidSwitcherAnimationSettings` 的 dimming alpha |
 | 桌面打开 App / 返回桌面的转场 | 同上（`dimmingAlphaInApplication`） |
 | 负一屏 Today View | CoreMaterial `homeScreenOverlay` recipe 的 `tintAlpha` |
-| 下拉搜索 Spotlight | `SBSearchBackdropView` 内 MTMaterialView 的压黑叠层（`knowledge` 系 recipe + 叠层 alpha 双保险） |
+| 下拉搜索 Spotlight | `SBSearchBackdropView` → `SBHomeScreenMaterialView` → `SBDarkeningImageView` 的 `brightness`（CAFilter 压暗层） |
 | 文件夹展开背景 | CoreMaterial `folderExpandedBackgroundHome` recipe 的 `tintAlpha` |
 
 > App 资源库（App Library）在 iOS 15 上复用主屏那套 backdrop，是否随负一屏一起变化需在真机确认。
@@ -32,7 +32,7 @@
 - 递归改写 description 里的 `tintAlpha`，不限层级，`blurRadius` 等模糊参数原样透传。
 - 按 recipe 名白名单匹配（`homeScreenOverlay` / `folderExpandedBackgroundHome` / `knowledge` 系），不碰控制中心 / 通知中心 / Dock / 锁屏。
 - CoreMaterial 的两种 init 签名（4 参数 / 3 参数）同时 hook，并覆盖 `descendantDescriptions`，避免漏掉下拉搜索的 descendant recipe。
-- 下拉搜索额外兜底：`SBSearchBackdropView` 内 MTMaterialView 的压黑叠层（`primaryOverlayView` 等）背景 alpha，只改 tint 不改模糊层。
+- 下拉搜索的压黑层是 `SBDarkeningImageView.brightness`（通过 `kCAFilterColorBrightness` 压暗，负值=压暗、0=不压暗），跟 recipe/tintAlpha 无关——这是 v1.0.1 不生效的根因。v1.0.2 改 hook 它的 `setBrightness:`，以系统原值为锚点分段映射（50% 原样 / 100%→0 / 0%→-1）；用 `SBSearchBackdropView` 布局时打标记限定实例，不误伤主屏常态/负一屏/Widget 的同类 view。
 
 ## 编译
 

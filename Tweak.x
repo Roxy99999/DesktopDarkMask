@@ -178,18 +178,50 @@ static id DDMDescriptionWithAlpha(id desc) {
 %end
 %end
 
-// ---------- 下拉搜索压黑层兜底 ----------
-// SDK 里没有 SBSearchBackdropView 声明，前向声明避免编译期找不到类。
+// ---------- 下拉搜索压黑层（真正命中点） ----------
+// 从 SpringBoardHome 二进制挖到的确切链路（iOS 15 同构，长期稳定）：
+//   SBSearchBackdropView._materialView  ->  SBHomeScreenMaterialView
+//   SBHomeScreenMaterialView.backgroundView  ->  SBDarkeningImageView
+//   SBDarkeningImageView.brightness (double, kCAFilterColorBrightness 乘法滤镜)
+// 下拉搜索背景的「模糊后压黑」就是这层 brightness（负数=压暗，0=不压暗）。
+// 它跟 MTMaterialView 的 tintAlpha、字符串 recipe 都无关 —— 这就是之前
+// recipe hook 和 overlay view hook 全部命空的原因。
+//
+// 只 hook SBDarkeningImageView（专用于压黑），不碰模糊层，
+// 也不碰控制中心 / 通知 / 锁屏。以系统传入原值为锚点分段映射：
+//   50%  -> 系统原值（精确还原）
+//   100% -> 0.0    （不压暗，全透明）
+//   0%   -> -1.0   （最暗，全黑）
+// SDK 无这些类声明，前向声明 + 运行时判断，避免旧系统安全模式。
+@interface SBDarkeningImageView : UIView
+- (double)brightness;
+- (void)setBrightness:(double)arg1;
+@end
+@interface SBHomeScreenMaterialView : UIView
+@end
 @interface SBSearchBackdropView : UIView
 @end
 
-// iOS 15 下拉搜索时，SBSearchBackdropView 内的 MTMaterialView 用「整数 recipe」
-// 渲染，不走上面的字符串 recipe 白名单，所以 recipe hook 命中不到。
-// MTMaterialView 的压黑由 primaryOverlayView / baseOverlayView /
-// secondaryOverlayView 这几个 UIView 叠层渲染；模糊层是独立的 _backdropView。
-// 因此只改叠层背景色的 alpha —— 不碰模糊层，也不碰控制中心 / 通知 / 锁屏。
-// 用 associated object 记住系统原始颜色，每次基于原值变换，避免反复叠加。
-static char kDDMOverlayOrigColorKey;
+static double DDMBrightnessTransform(double systemBrightness) {
+    // kCAFilterColorBrightness: inputAmount ∈ [-1,1]，负值压暗、0 不压暗、正值提亮。
+    // 系统下拉搜索传的是负值（约 -0.3~-0.5）。以系统原值为 50% 锚点。
+    if (ddmOpacity >= 50.0) {
+        // 50% -> 原值；100% -> 0.0（不压暗，全透明）
+        double t = (ddmOpacity - 50.0) / 50.0;   // 0..1
+        return systemBrightness * (1.0 - t);
+    }
+    // 0% -> -1.0（最暗，全黑）；50% -> 原值
+    double t = (50.0 - ddmOpacity) / 50.0;       // 0..1
+    return systemBrightness + (-1.0 - systemBrightness) * t;
+}
+
+// 只改下拉搜索那一层：SBDarkeningImageView 也用于主屏常态/负一屏/Widget，
+// 全局 hook 会误伤已生效的界面。用「标记」限定：在 SBSearchBackdropView
+// 布局时给它的 darkening view 打标记，setBrightness: 只认带标记的 view。
+// 不用父链判断——setBrightness: 常在初始化（尚未入父链）时就被调用。
+static char kDDMIsSearchDarkeningKey;
+static char kDDMSystemBrightnessKey;
+static char kDDMAppliedOnceKey;
 
 static id DDMSafeIvarValue(id obj, const char *name) {
     if (!obj) return nil;
@@ -203,40 +235,43 @@ static id DDMSafeIvarValue(id obj, const char *name) {
 }
 
 %group DDMSearchBackdrop
+
 %hook SBSearchBackdropView
 - (void)layoutSubviews {
     %orig;
-    if (DDMIsNative()) return;
-
+    // _materialView (SBHomeScreenMaterialView).backgroundView (SBDarkeningImageView)
     id mv = DDMSafeIvarValue(self, "_materialView");
-    if (![mv isKindOfClass:[UIView class]]) return;
-
-    const char *overlayIvars[] = {
-        "_primaryOverlayView", "_baseOverlayView", "_secondaryOverlayView"
-    };
-    for (int i = 0; i < 3; i++) {
-        UIView *ov = DDMSafeIvarValue(mv, overlayIvars[i]);
-        if (![ov isKindOfClass:[UIView class]]) continue;
-        UIColor *bg = ov.backgroundColor;
-        if (![bg isKindOfClass:[UIColor class]]) continue;
-
-        UIColor *orig = objc_getAssociatedObject(ov, &kDDMOverlayOrigColorKey);
-        if (![orig isKindOfClass:[UIColor class]]) {
-            objc_setAssociatedObject(ov, &kDDMOverlayOrigColorKey, bg,
+    if ([mv isKindOfClass:[SBHomeScreenMaterialView class]]) {
+        UIView *dark = [mv backgroundView];
+        if ([dark isKindOfClass:[SBDarkeningImageView class]]) {
+            objc_setAssociatedObject(dark, &kDDMIsSearchDarkeningKey, @(YES),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            orig = bg;
-        }
-        CGFloat r = 0, g = 0, b = 0, a = 0;
-        if (![orig getRed:&r green:&g blue:&b alpha:&a]) continue;
-
-        double transformed = DDMTransform(a, ddmOpacity);
-        UIColor *target = [UIColor colorWithRed:r green:g blue:b alpha:transformed];
-        if (![bg isEqual:target]) {
-            ov.backgroundColor = target;
+            // 初始化阶段 setBrightness: 可能早于标记调用而漏掉。
+            // 这里主动触发一次：读当前系统值并回调 setBrightness:（会走下面的 hook 变换）。
+            // 用 once 标记防止 layout 反复调用导致叠加。
+            if (!DDMIsNative() && !objc_getAssociatedObject(dark, &kDDMAppliedOnceKey)) {
+                objc_setAssociatedObject(dark, &kDDMAppliedOnceKey, @(YES),
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                double cur = [(SBDarkeningImageView *)dark brightness];
+                [(SBDarkeningImageView *)dark setBrightness:cur];
+            }
         }
     }
 }
 %end
+
+%hook SBDarkeningImageView
+- (void)setBrightness:(double)arg1 {
+    NSNumber *marked = objc_getAssociatedObject(self, &kDDMIsSearchDarkeningKey);
+    if (![marked boolValue]) { %orig; return; }
+    // 记住系统设置的原始亮度（变换前的值），供 layout 主动应用时使用
+    objc_setAssociatedObject(self, &kDDMSystemBrightnessKey, @(arg1),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (DDMIsNative()) { %orig; return; }
+    %orig(DDMBrightnessTransform(arg1));
+}
+%end
+
 %end
 
 %ctor {
@@ -266,8 +301,8 @@ static id DDMSafeIvarValue(id obj, const char *name) {
         }
     }
 
-    // 下拉搜索压黑兜底：类存在才 hook，避免旧系统安全模式。
-    if (objc_getClass("SBSearchBackdropView")) {
+    // 下拉搜索压黑层（SBDarkeningImageView）：类存在才 hook，避免旧系统安全模式。
+    if (objc_getClass("SBDarkeningImageView")) {
         %init(DDMSearchBackdrop);
     }
 }
