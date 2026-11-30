@@ -239,22 +239,17 @@ static id DDMSafeIvarValue(id obj, const char *name) {
 %hook SBSearchBackdropView
 - (void)layoutSubviews {
     %orig;
-    // _materialView (SBHomeScreenMaterialView).backgroundView (SBDarkeningImageView)
+    // 只读 ivar，不发 backgroundView 消息：该 getter 是我从 iOS 14.8 二进制推断的，
+    // iOS 15.4.1 上未必存在，直接 objc_msgSend 会抛异常导致 SpringBoard 崩溃进安全模式。
     id mv = DDMSafeIvarValue(self, "_materialView");
     if ([mv isKindOfClass:%c(SBHomeScreenMaterialView)]) {
-        UIView *dark = ((UIView *(*)(id, SEL))objc_msgSend)(mv, @selector(backgroundView));
+        id dark = DDMSafeIvarValue(mv, "_backgroundView");
         if ([dark isKindOfClass:%c(SBDarkeningImageView)]) {
             objc_setAssociatedObject(dark, &kDDMIsSearchDarkeningKey, @(YES),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            // 初始化阶段 setBrightness: 可能早于标记调用而漏掉。
-            // 这里主动触发一次：读当前系统值并回调 setBrightness:（会走下面的 hook 变换）。
-            // 用 once 标记防止 layout 反复调用导致叠加。
-            if (!DDMIsNative() && !objc_getAssociatedObject(dark, &kDDMAppliedOnceKey)) {
-                objc_setAssociatedObject(dark, &kDDMAppliedOnceKey, @(YES),
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                double cur = [(SBDarkeningImageView *)dark brightness];
-                [(SBDarkeningImageView *)dark setBrightness:cur];
-            }
+            // 不主动读/写 brightness：它是 double 还是 float 在不同 iOS 版本可能不同，
+            // 主动回调会用错 ABI；而且 layout 每次都会进来，主动设置还会重复叠加。
+            // 下拉搜索时系统会自己调 setBrightness:，那时标记已存在，hook 会正常变换。
         }
     }
 }
@@ -274,24 +269,11 @@ static id DDMSafeIvarValue(id obj, const char *name) {
 
 %end
 
-// ---------- 主屏 dimming window（下拉搜索背景变暗的主控制点） ----------
-// SBUIController 持有 _homeScreenDimmingWindow，下拉搜索/负一屏/切换器返回主屏
-// 时系统调 setHomeScreenDimmingAlpha:behaviorMode:completion: 驱动一层全屏压暗
-// window。arg0 就是 dimming alpha（0=不压暗，1=全黑），正好对应滑块语义。
-// 这是「桌面下拉搜索背景变暗」最直接的控制点，与 recipe / brightness 互补。
-// 前向声明 + 运行时判断，避免链接错误 / 旧系统安全模式。
-@interface SBUIController : NSObject
-- (void)setHomeScreenDimmingAlpha:(CGFloat)arg0 behaviorMode:(NSInteger)arg1 completion:(id)arg2;
-@end
-
-%group DDMHomeDimming
-%hook SBUIController
-- (void)setHomeScreenDimmingAlpha:(CGFloat)arg0 behaviorMode:(NSInteger)arg1 completion:(id)arg2 {
-    if (DDMIsNative()) { %orig; return; }
-    %orig(DDMTransform(arg0, ddmOpacity), arg1, arg2);
-}
-%end
-%end
+// ---------- 关于主屏 dimming window ----------
+// 曾尝试 hook SBUIController 的 setHomeScreenDimmingAlpha:behaviorMode:completion:，
+// 但该方法签名是从二进制字符串推断的，参数类型一旦与实际不符，替换 IMP 后
+// %orig 传参错位会直接让 SpringBoard 崩溃进安全模式。已移除，
+// 下拉搜索改由上面已确认的 SBDarkeningImageView.brightness 单独控制。
 
 %ctor {
     DDMReloadPrefs();
@@ -320,15 +302,8 @@ static id DDMSafeIvarValue(id obj, const char *name) {
         }
     }
 
-    // 下拉搜索压黑层（SBDarkeningImageView）：类存在才 hook，避免旧系统安全模式。
-    if (objc_getClass("SBDarkeningImageView")) {
+    // 下拉搜索压黑层：两个类都存在才 hook，避免旧系统安全模式。
+    if (objc_getClass("SBDarkeningImageView") && objc_getClass("SBSearchBackdropView")) {
         %init(DDMSearchBackdrop);
-    }
-
-    // 主屏 dimming window（下拉搜索背景变暗的主控制点）
-    Class uiCtl = objc_getClass("SBUIController");
-    if (uiCtl && [uiCtl instancesRespondToSelector:
-                  @selector(setHomeScreenDimmingAlpha:behaviorMode:completion:)]) {
-        %init(DDMHomeDimming);
     }
 }
