@@ -7,32 +7,45 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install build tools
-        run: brew install dpkg ldid
-
-      - name: Install Theos (SDK included as submodule)
+      - name: Install build tools (Linux)
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          sudo apt-get update
+          sudo apt-get install -y clang llvm ldid dpkg-dev binutils git curl build-essential flex bzip2 libxml2-dev
+          # Ubuntu 的 llvm 提供 llvm-lipo / llvm-objdump；做 macOS 工具名的软链供 assemble.sh 使用
+          sudo ln -sf "$(command -v llvm-lipo)" /usr/local/bin/lipo || true
+          echo "clang=$(clang --version | head -1)"
+          echo "llvm-lipo=$(llvm-lipo --version | head -1 2>/dev/null || echo missing)"
+
+      - name: Install Theos + iOS SDK (Linux cross-compile)
+        run: |
+          git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/theos/sdks"
+          # theos/sdks 仓库含带私有符号 tbd 的 SDK；只取 iPhoneOS15.6（适配 iOS 15.4.1 目标）
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/theos-sdk-repo"
+          cd "$HOME/theos-sdk-repo"
+          git sparse-checkout set iPhoneOS15.6.sdk
+          cp -R iPhoneOS15.6.sdk "$HOME/theos/sdks/"
+          echo "SDK dirs: $(ls "$HOME/theos/sdks")"
 
       - name: Compile tweak and prefs
         run: |
           set -o pipefail
           echo "::notice::[SDK] theos_sdks=$(ls "$THEOS/sdks" 2>/dev/null | tr '\n' ' ')"
-          echo "::notice::[SDK] xcode_ios=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null)"
           make clean || true
           if ! make THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee compile.log; then
             grep -iE "error:|undefined|symbol|ld:|clang:|referenced from|note:|isysroot" compile.log | head -30 | while IFS= read -r line; do echo "::error::[ERR] $line"; done
             exit 1
           fi
+          echo "::notice::[ARTIFACTS] $(find .theos/obj -name 'DesktopDarkMask*.dylib' -o -name 'DesktopDarkMaskPrefs' 2>/dev/null | tr '\n' ' ')"
 
-      - name: Assemble deb manually
-        run: bash assemble.sh
+      - name: Assemble deb
+        run: bash assemble_linux.sh
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
