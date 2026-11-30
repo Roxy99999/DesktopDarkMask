@@ -17,7 +17,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <math.h>
-#include <string.h>
 
 static NSString *const kDomain = @"com.roxy.desktopdarkmask";
 static BOOL ddmEnabled = YES;
@@ -179,122 +178,66 @@ static id DDMDescriptionWithAlpha(id desc) {
 %end
 %end
 
-// ---------- 下拉搜索压黑层（真正命中点） ----------
-// 从 SpringBoardHome 二进制挖到的确切链路（iOS 15 同构，长期稳定）：
-//   SBSearchBackdropView._materialView  ->  SBHomeScreenMaterialView
-//   SBHomeScreenMaterialView.backgroundView  ->  SBDarkeningImageView
-//   SBDarkeningImageView.brightness (double, kCAFilterColorBrightness 乘法滤镜)
-// 下拉搜索背景的「模糊后压黑」就是这层 brightness（负数=压暗，0=不压暗）。
-// 它跟 MTMaterialView 的 tintAlpha、字符串 recipe 都无关 —— 这就是之前
-// recipe hook 和 overlay view hook 全部命空的原因。
-//
-// 只 hook SBDarkeningImageView（专用于压黑），不碰模糊层，
-// 也不碰控制中心 / 通知 / 锁屏。以系统传入原值为锚点分段映射：
-//   50%  -> 系统原值（精确还原）
-//   100% -> 0.0    （不压暗，全透明）
-//   0%   -> -1.0   （最暗，全黑）
-// SDK 无这些类声明，前向声明 + 运行时判断，避免旧系统安全模式。
-@interface SBDarkeningImageView : UIView
-- (double)brightness;
-- (void)setBrightness:(double)arg1;
-@end
-@interface SBHomeScreenMaterialView : UIView
-@end
+// ---------- 下拉搜索压黑层兜底 ----------
+// SDK 里没有 SBSearchBackdropView 声明，前向声明避免编译期找不到类。
 @interface SBSearchBackdropView : UIView
 @end
 
-static double DDMBrightnessTransform(double systemBrightness) {
-    // kCAFilterColorBrightness: inputAmount ∈ [-1,1]，负值压暗、0 不压暗、正值提亮。
-    // 系统下拉搜索传的是负值（约 -0.3~-0.5）。以系统原值为 50% 锚点。
-    if (ddmOpacity >= 50.0) {
-        // 50% -> 原值；100% -> 0.0（不压暗，全透明）
-        double t = (ddmOpacity - 50.0) / 50.0;   // 0..1
-        return systemBrightness * (1.0 - t);
-    }
-    // 0% -> -1.0（最暗，全黑）；50% -> 原值
-    double t = (50.0 - ddmOpacity) / 50.0;       // 0..1
-    return systemBrightness + (-1.0 - systemBrightness) * t;
-}
-
-// 只改下拉搜索那一层：SBDarkeningImageView 也用于主屏常态/负一屏/Widget，
-// 全局 hook 会误伤已生效的界面。用「标记」限定：在 SBSearchBackdropView
-// 布局时给它的 darkening view 打标记，setBrightness: 只认带标记的 view。
-// 不用父链判断——setBrightness: 常在初始化（尚未入父链）时就被调用。
-static char kDDMIsSearchDarkeningKey;
-static char kDDMSystemBrightnessKey;
+// iOS 15 下拉搜索时，SBSearchBackdropView 内的 MTMaterialView 用「整数 recipe」
+// 渲染，不走上面的字符串 recipe 白名单，所以 recipe hook 命中不到。
+// MTMaterialView 的压黑由 primaryOverlayView / baseOverlayView /
+// secondaryOverlayView 这几个 UIView 叠层渲染；模糊层是独立的 _backdropView。
+// 因此只改叠层背景色的 alpha —— 不碰模糊层，也不碰控制中心 / 通知 / 锁屏。
+// 用 associated object 记住系统原始颜色，每次基于原值变换，避免反复叠加。
+static char kDDMOverlayOrigColorKey;
 
 static id DDMSafeIvarValue(id obj, const char *name) {
     if (!obj) return nil;
     Class cls = object_getClass(obj);
     while (cls) {
         Ivar iv = class_getInstanceVariable(cls, name);
-        if (iv) {
-            // 只把「对象类型」ivar 当 id 读；若 iOS 15 把它改成基本类型，
-            // object_getIvar 会把标量当指针返回，后续 isKindOfClass 直接崩。
-            const char *type = ivar_getTypeEncoding(iv);
-            if (!type || type[0] != '@') return nil;
-            return object_getIvar(obj, iv);
-        }
+        if (iv) return object_getIvar(obj, iv);
         cls = class_getSuperclass(cls);
     }
     return nil;
 }
 
-// 运行时校验 setBrightness: 的真实签名：
-// 必须存在且是 void + double 参数（编码 "v@:d"）。
-// 若方法不存在，Logos 的 %orig 会调到不存在的 IMP；
-// 若参数是 float（"v@:f"），读 double 寄存器会拿到垃圾值。两种情况都会让
-// SpringBoard 崩溃进安全模式，所以不满足就整组跳过 hook。
-static BOOL DDMHasValidBrightnessSetter(Class cls) {
-    if (!cls) return NO;
-    Method m = class_getInstanceMethod(cls, @selector(setBrightness:));
-    if (!m) return NO;
-    const char *enc = method_getTypeEncoding(m);
-    if (!enc) return NO;
-    // 编码形如 v@:d —— 返回 void，第 4 位是 double 参数
-    return enc[0] == 'v' && strchr(enc, 'd') != NULL;
-}
-
 %group DDMSearchBackdrop
-
 %hook SBSearchBackdropView
 - (void)layoutSubviews {
     %orig;
-    // 只读 ivar，不发 backgroundView 消息：该 getter 是我从 iOS 14.8 二进制推断的，
-    // iOS 15.4.1 上未必存在，直接 objc_msgSend 会抛异常导致 SpringBoard 崩溃进安全模式。
+    if (DDMIsNative()) return;
+
     id mv = DDMSafeIvarValue(self, "_materialView");
-    if ([mv isKindOfClass:%c(SBHomeScreenMaterialView)]) {
-        id dark = DDMSafeIvarValue(mv, "_backgroundView");
-        if ([dark isKindOfClass:%c(SBDarkeningImageView)]) {
-            objc_setAssociatedObject(dark, &kDDMIsSearchDarkeningKey, @(YES),
+    if (![mv isKindOfClass:[UIView class]]) return;
+
+    const char *overlayIvars[] = {
+        "_primaryOverlayView", "_baseOverlayView", "_secondaryOverlayView"
+    };
+    for (int i = 0; i < 3; i++) {
+        UIView *ov = DDMSafeIvarValue(mv, overlayIvars[i]);
+        if (![ov isKindOfClass:[UIView class]]) continue;
+        UIColor *bg = ov.backgroundColor;
+        if (![bg isKindOfClass:[UIColor class]]) continue;
+
+        UIColor *orig = objc_getAssociatedObject(ov, &kDDMOverlayOrigColorKey);
+        if (![orig isKindOfClass:[UIColor class]]) {
+            objc_setAssociatedObject(ov, &kDDMOverlayOrigColorKey, bg,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            // 不主动读/写 brightness：它是 double 还是 float 在不同 iOS 版本可能不同，
-            // 主动回调会用错 ABI；而且 layout 每次都会进来，主动设置还会重复叠加。
-            // 下拉搜索时系统会自己调 setBrightness:，那时标记已存在，hook 会正常变换。
+            orig = bg;
+        }
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if (![orig getRed:&r green:&g blue:&b alpha:&a]) continue;
+
+        double transformed = DDMTransform(a, ddmOpacity);
+        UIColor *target = [UIColor colorWithRed:r green:g blue:b alpha:transformed];
+        if (![bg isEqual:target]) {
+            ov.backgroundColor = target;
         }
     }
 }
 %end
-
-%hook SBDarkeningImageView
-- (void)setBrightness:(double)arg1 {
-    NSNumber *marked = objc_getAssociatedObject(self, &kDDMIsSearchDarkeningKey);
-    if (![marked boolValue]) { %orig; return; }
-    // 记住系统设置的原始亮度（变换前的值），供 layout 主动应用时使用
-    objc_setAssociatedObject(self, &kDDMSystemBrightnessKey, @(arg1),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (DDMIsNative()) { %orig; return; }
-    %orig(DDMBrightnessTransform(arg1));
-}
 %end
-
-%end
-
-// ---------- 关于主屏 dimming window ----------
-// 曾尝试 hook SBUIController 的 setHomeScreenDimmingAlpha:behaviorMode:completion:，
-// 但该方法签名是从二进制字符串推断的，参数类型一旦与实际不符，替换 IMP 后
-// %orig 传参错位会直接让 SpringBoard 崩溃进安全模式。已移除，
-// 下拉搜索改由上面已确认的 SBDarkeningImageView.brightness 单独控制。
 
 %ctor {
     DDMReloadPrefs();
@@ -323,11 +266,8 @@ static BOOL DDMHasValidBrightnessSetter(Class cls) {
         }
     }
 
-    // 下拉搜索压黑层：类存在 + setBrightness: 签名确认为 double 才 hook。
-    // 任一不满足就整组跳过，宁可这一处不生效，也不能让 SpringBoard 进安全模式。
-    Class darkCls = objc_getClass("SBDarkeningImageView");
-    Class searchCls = objc_getClass("SBSearchBackdropView");
-    if (darkCls && searchCls && DDMHasValidBrightnessSetter(darkCls)) {
+    // 下拉搜索压黑兜底：类存在才 hook，避免旧系统安全模式。
+    if (objc_getClass("SBSearchBackdropView")) {
         %init(DDMSearchBackdrop);
     }
 }

@@ -7,67 +7,32 @@ on:
 
 jobs:
   build:
-    # 固定到已知的 22.04 软件源，避免 latest 滚动到新版本后 apt 源行为变化
-    runs-on: ubuntu-22.04
+    runs-on: macos-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install build tools (Linux)
+      - name: Install build tools
+        run: brew install dpkg ldid
+
+      - name: Install Theos (SDK included as submodule)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential fakeroot rsync curl perl zip git ca-certificates \
-            libxml2-dev xz-utils llvm llvm-14-tools clang dpkg-dev binutils
-          echo "clang=$(clang --version | head -1)"
-          echo "llvm-lipo=$(command -v llvm-lipo || command -v llvm-lipo-14 || echo missing)"
-          echo "llvm-objdump=$(command -v llvm-objdump || command -v llvm-objdump-14 || echo missing)"
-
-      # Ubuntu 源里没有 ldid；直接装 Procursus 预编译的 Linux 版，Theos 签名阶段需要它
-      - name: Install ldid
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/ldid" \
-            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
-          sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
-          ldid -h 2>&1 | head -3 || true
-
-      - name: Install Theos + iOS toolchain + SDK
-        run: |
-          set -o pipefail
-          export THEOS="$HOME/theos"
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
-          # vendor/include 与 vendor/lib 是子模块，浅克隆后必须初始化，否则 Theos 直接报错退出
-          git -C "$THEOS" submodule update --init --recursive --depth 1
-
-          mkdir -p "$THEOS/toolchain"
-          ARCH=$(uname -m)
-          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-$ARCH.tar.xz" \
-            | tar -xJ -C "$THEOS/toolchain"
-          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
-          echo "toolchain=$THEOS/toolchain/linux/iphone/bin/clang"
-
-          mkdir -p "$THEOS/sdks"
-          git clone --depth 1 --filter=blob:none --sparse \
-            https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
-          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS15.6.sdk
-          cp -R "$RUNNER_TEMP/theos-sdks/iPhoneOS15.6.sdk" "$THEOS/sdks/"
-          echo "SDK dirs: $(ls "$THEOS/sdks" | tr '\n' ' ')"
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
 
       - name: Compile tweak and prefs
         run: |
           set -o pipefail
           echo "::notice::[SDK] theos_sdks=$(ls "$THEOS/sdks" 2>/dev/null | tr '\n' ' ')"
+          echo "::notice::[SDK] xcode_ios=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null)"
           make clean || true
           if ! make THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee compile.log; then
-            grep -iE "error:|undefined|symbol|ld:|clang:|referenced from|note:|isysroot" compile.log \
-              | head -30 | while IFS= read -r line; do echo "::error::[ERR] $line"; done
+            grep -iE "error:|undefined|symbol|ld:|clang:|referenced from|note:|isysroot" compile.log | head -30 | while IFS= read -r line; do echo "::error::[ERR] $line"; done
             exit 1
           fi
-          echo "::notice::[ARTIFACTS] $(find .theos/obj -name 'DesktopDarkMask*.dylib' -o -name 'DesktopDarkMaskPrefs' 2>/dev/null | tr '\n' ' ')"
 
-      - name: Assemble deb
-        run: bash assemble_linux.sh
+      - name: Assemble deb manually
+        run: bash assemble.sh
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
