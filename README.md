@@ -20,7 +20,7 @@
 | 后台切换器（多任务卡片） | `SBFluidSwitcherAnimationSettings` 的 dimming alpha |
 | 桌面打开 App / 返回桌面的转场 | 同上（`dimmingAlphaInApplication`） |
 | 负一屏 Today View | CoreMaterial `homeScreenOverlay` recipe 的 `tintAlpha` |
-| 下拉搜索 Spotlight | CoreMaterial `knowledgeBackground` recipe 的 `tintAlpha` |
+| 下拉搜索 Spotlight | `SBSearchBackdropView` 内 MTMaterialView 的压黑叠层（`knowledge` 系 recipe + 叠层 alpha 双保险） |
 | 文件夹展开背景 | CoreMaterial `folderExpandedBackgroundHome` recipe 的 `tintAlpha` |
 
 > App 资源库（App Library）在 iOS 15 上复用主屏那套 backdrop，是否随负一屏一起变化需在真机确认。
@@ -29,9 +29,10 @@
 
 - 50% 时不改写任何系统值，天然精确还原系统默认，不依赖硬编码 alpha。
 - 非 50% 时以系统原始值为锚点分段线性映射：0%→全黑(1.0)，100%→全透明(0.0)。
-- recipe 只改 `baseMaterial.tinting.tintAlpha` 一个键，`blurRadius` 等模糊参数原样透传。
-- 按 recipe 名精确匹配，不碰控制中心 / 通知中心 / Dock / 锁屏。
-- CoreMaterial 的两种 init 签名（4 参数 / 3 参数）运行时判断兜底。
+- 递归改写 description 里的 `tintAlpha`，不限层级，`blurRadius` 等模糊参数原样透传。
+- 按 recipe 名白名单匹配（`homeScreenOverlay` / `folderExpandedBackgroundHome` / `knowledge` 系），不碰控制中心 / 通知中心 / Dock / 锁屏。
+- CoreMaterial 的两种 init 签名（4 参数 / 3 参数）同时 hook，并覆盖 `descendantDescriptions`，避免漏掉下拉搜索的 descendant recipe。
+- 下拉搜索额外兜底：`SBSearchBackdropView` 内 MTMaterialView 的压黑叠层（`primaryOverlayView` 等）背景 alpha，只改 tint 不改模糊层。
 
 ## 编译
 
@@ -46,4 +47,4 @@ bash assemble.sh
 
 ## 使用
 
-安装后在「设置 → DesktopDarkMask / 桌面黑色遮罩透明度调节」调整滑块，修改后重启用户空间生效。
+安装后在「设置 → DesktopDarkMask / 桌面黑色遮罩透明度调节」调整滑块。设置页底部有「注销 SpringBoard（重启用户空间）」按钮，点击确认后可让设置立即生效（本插件专属，其它插件不含此按钮）。

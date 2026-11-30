@@ -1,6 +1,6 @@
 Package: com.roxy.desktopdarkmask
 Name: 桌面黑色遮罩透明度调节
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Description: 调节桌面相关界面（后台切换器、负一屏、下拉搜索、资源库、文件夹、App 开合转场）背景模糊之后那层黑色压暗遮罩的透明度。0% 全黑，100% 全透明，默认 50% 为系统原生效果。适用于 iOS 15.4.1 / Dopamine rootless。
 Maintainer: Roxy99999

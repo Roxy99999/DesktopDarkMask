@@ -90,33 +90,61 @@ static double DDMTransform(double systemAlpha, double value) {
 
 // 只匹配目标界面的 recipe 名；控制中心(modules)、通知中心(platters)、
 // dock、锁屏(dashBoardPasscodeBackground) 等 recipe 都不会命中。
+// iOS 15.4.1 下拉搜索的 recipe 名公开资料无法确证，这里覆盖 knowledge 系列
+// 全部变体（knowledgeBackground / ...Dark / ...Zoomed.descendantrecipe 等）。
 static BOOL DDMIsTargetRecipe(NSString *name) {
     if (![name isKindOfClass:[NSString class]]) return NO;
     return [name containsString:@"homeScreenOverlay"] ||          // 负一屏（含 iPad 版）
            [name containsString:@"folderExpandedBackgroundHome"] || // 文件夹展开
-           [name containsString:@"knowledgeBackground"];            // 下拉搜索
+           [name containsString:@"knowledge"];                      // 下拉搜索（全变体）
 }
 
-// 只改 baseMaterial.tinting.tintAlpha，其余字段（blurRadius / backdropScale /
-// zoom / styles 等）原样传入 %orig，由系统解析，天然保留原模糊效果。
-static NSDictionary *DDMDescriptionWithAlpha(NSDictionary *desc) {
-    if (![desc isKindOfClass:[NSDictionary class]]) return desc;
-    NSDictionary *base = desc[@"baseMaterial"];
-    if (![base isKindOfClass:[NSDictionary class]]) return desc;
-    NSDictionary *tinting = base[@"tinting"];
-    if (![tinting isKindOfClass:[NSDictionary class]]) return desc;
-    NSNumber *origTint = tinting[@"tintAlpha"];
-    if (![origTint isKindOfClass:[NSNumber class]]) return desc;
+// 递归遍历 description，只改出现的 tintAlpha 数值，其余字段
+// （blurRadius / backdropScale / zoom / tintColor / styles 等）原样保留。
+// 下拉搜索的 descendantrecipe / 深色变体里 tintAlpha 层级与负一屏不同，
+// 所以不再写死 baseMaterial.tinting.tintAlpha 这一条路径。
+static id DDMRewriteTintAlpha(id obj, BOOL *changed) {
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        NSMutableDictionary *md = nil;
+        for (NSString *key in dict) {
+            id val = dict[key];
+            if ([key isEqualToString:@"tintAlpha"] && [val isKindOfClass:[NSNumber class]]) {
+                double transformed = DDMTransform(((NSNumber *)val).doubleValue, ddmOpacity);
+                if (!md) md = [dict mutableCopy];
+                md[key] = @(transformed);
+                if (changed) *changed = YES;
+            } else {
+                id rewritten = DDMRewriteTintAlpha(val, changed);
+                if (rewritten != val) {
+                    if (!md) md = [dict mutableCopy];
+                    md[key] = rewritten;
+                }
+            }
+        }
+        return md ? md : obj;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)obj;
+        NSMutableArray *ma = nil;
+        for (NSUInteger i = 0; i < arr.count; i++) {
+            id val = arr[i];
+            id rewritten = DDMRewriteTintAlpha(val, changed);
+            if (rewritten != val) {
+                if (!ma) ma = [arr mutableCopy];
+                ma[i] = rewritten;
+            }
+        }
+        return ma ? ma : obj;
+    }
+    return obj;
+}
 
-    double transformed = DDMTransform(origTint.doubleValue, ddmOpacity);
-
-    NSMutableDictionary *mt = [tinting mutableCopy];
-    mt[@"tintAlpha"] = @(transformed);
-    NSMutableDictionary *mb = [base mutableCopy];
-    mb[@"tinting"] = mt;
-    NSMutableDictionary *md = [desc mutableCopy];
-    md[@"baseMaterial"] = mb;
-    return md;
+static id DDMDescriptionWithAlpha(id desc) {
+    if (![desc isKindOfClass:[NSDictionary class]] && ![desc isKindOfClass:[NSArray class]]) return desc;
+    BOOL changed = NO;
+    id result = DDMRewriteTintAlpha(desc, &changed);
+    return changed ? result : desc;
 }
 
 // iOS 15（15.3.1/15.4.1）：4 参数版本
@@ -128,6 +156,7 @@ static NSDictionary *DDMDescriptionWithAlpha(NSDictionary *desc) {
                    bundle:(id)bundle {
     if (!DDMIsNative() && DDMIsTargetRecipe(name)) {
         desc = DDMDescriptionWithAlpha(desc);
+        descs = DDMDescriptionWithAlpha(descs);  // descendantrecipe 的 tintAlpha 可能在这里
     }
     return %orig(name, desc, descs, bundle);
 }
@@ -142,8 +171,70 @@ static NSDictionary *DDMDescriptionWithAlpha(NSDictionary *desc) {
    descendantDescriptions:(id)descs {
     if (!DDMIsNative() && DDMIsTargetRecipe(name)) {
         desc = DDMDescriptionWithAlpha(desc);
+        descs = DDMDescriptionWithAlpha(descs);
     }
     return %orig(name, desc, descs);
+}
+%end
+%end
+
+// ---------- 下拉搜索压黑层兜底 ----------
+// SDK 里没有 SBSearchBackdropView 声明，前向声明避免编译期找不到类。
+@interface SBSearchBackdropView : UIView
+@end
+
+// iOS 15 下拉搜索时，SBSearchBackdropView 内的 MTMaterialView 用「整数 recipe」
+// 渲染，不走上面的字符串 recipe 白名单，所以 recipe hook 命中不到。
+// MTMaterialView 的压黑由 primaryOverlayView / baseOverlayView /
+// secondaryOverlayView 这几个 UIView 叠层渲染；模糊层是独立的 _backdropView。
+// 因此只改叠层背景色的 alpha —— 不碰模糊层，也不碰控制中心 / 通知 / 锁屏。
+// 用 associated object 记住系统原始颜色，每次基于原值变换，避免反复叠加。
+static char kDDMOverlayOrigColorKey;
+
+static id DDMSafeIvarValue(id obj, const char *name) {
+    if (!obj) return nil;
+    Class cls = object_getClass(obj);
+    while (cls) {
+        Ivar iv = class_getInstanceVariable(cls, name);
+        if (iv) return object_getIvar(obj, iv);
+        cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
+%group DDMSearchBackdrop
+%hook SBSearchBackdropView
+- (void)layoutSubviews {
+    %orig;
+    if (DDMIsNative()) return;
+
+    id mv = DDMSafeIvarValue(self, "_materialView");
+    if (![mv isKindOfClass:[UIView class]]) return;
+
+    const char *overlayIvars[] = {
+        "_primaryOverlayView", "_baseOverlayView", "_secondaryOverlayView"
+    };
+    for (int i = 0; i < 3; i++) {
+        UIView *ov = DDMSafeIvarValue(mv, overlayIvars[i]);
+        if (![ov isKindOfClass:[UIView class]]) continue;
+        UIColor *bg = ov.backgroundColor;
+        if (![bg isKindOfClass:[UIColor class]]) continue;
+
+        UIColor *orig = objc_getAssociatedObject(ov, &kDDMOverlayOrigColorKey);
+        if (![orig isKindOfClass:[UIColor class]]) {
+            objc_setAssociatedObject(ov, &kDDMOverlayOrigColorKey, bg,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            orig = bg;
+        }
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if (![orig getRed:&r green:&g blue:&b alpha:&a]) continue;
+
+        double transformed = DDMTransform(a, ddmOpacity);
+        UIColor *target = [UIColor colorWithRed:r green:g blue:b alpha:transformed];
+        if (![bg isEqual:target]) {
+            ov.backgroundColor = target;
+        }
+    }
 }
 %end
 %end
@@ -160,14 +251,23 @@ static NSDictionary *DDMDescriptionWithAlpha(NSDictionary *desc) {
 
     %init;  // SBFluidSwitcherAnimationSettings（默认 group）
 
-    // 运行时判断 CoreMaterial 的 init 签名，两种 selector 兜底，
+    // 运行时判断 CoreMaterial 的 init 签名：两种 selector 各自独立 hook，
+    // 不再二选一 —— 不同 recipe 可能走不同初始化器，二选一会漏掉下拉搜索。
     // 类或方法不存在时对应 group 不初始化，避免安全模式。
     Class cls = objc_getClass("MTRecipeMaterialSettings");
-    if (cls && [cls instancesRespondToSelector:
-                @selector(initWithRecipeName:andDescription:descendantDescriptions:bundle:)]) {
-        %init(DDMMaterialModern);
-    } else if (cls && [cls instancesRespondToSelector:
-                       @selector(initWithRecipeName:andDescription:descendantDescriptions:)]) {
-        %init(DDMMaterialLegacy);
+    if (cls) {
+        if ([cls instancesRespondToSelector:
+             @selector(initWithRecipeName:andDescription:descendantDescriptions:bundle:)]) {
+            %init(DDMMaterialModern);
+        }
+        if ([cls instancesRespondToSelector:
+             @selector(initWithRecipeName:andDescription:descendantDescriptions:)]) {
+            %init(DDMMaterialLegacy);
+        }
+    }
+
+    // 下拉搜索压黑兜底：类存在才 hook，避免旧系统安全模式。
+    if (objc_getClass("SBSearchBackdropView")) {
+        %init(DDMSearchBackdrop);
     }
 }

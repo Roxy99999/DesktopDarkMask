@@ -23,4 +23,5 @@
 
 @interface DesktopDarkMaskRootListController : PSListController
 - (void)followAuthor;
+- (void)respring;
 @end
