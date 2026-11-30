@@ -37,6 +37,8 @@ jobs:
           export THEOS="$HOME/theos"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+          # vendor/include 与 vendor/lib 是子模块，浅克隆后必须初始化，否则 Theos 直接报错退出
+          git -C "$THEOS" submodule update --init --recursive --depth 1
 
           mkdir -p "$THEOS/toolchain"
           ARCH=$(uname -m)
