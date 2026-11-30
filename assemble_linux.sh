@@ -13,11 +13,19 @@ LOADER_DIR="$JB/Library/PreferenceLoader/Preferences"
 rm -rf "$STAGE"
 mkdir -p "$DLIB_DIR" "$BUNDLE_DIR" "$LOADER_DIR" "$STAGE/DEBIAN"
 
-LIPO=$(command -v llvm-lipo || command -v lipo || true)
-OBJDUMP=$(command -v llvm-objdump || true)
+LIPO=$(command -v llvm-lipo || command -v llvm-lipo-14 || command -v lipo || true)
+OBJDUMP=$(command -v llvm-objdump || command -v llvm-objdump-14 || true)
+if [ -z "$LIPO" ]; then
+  echo "::error::no lipo tool found (need llvm-lipo or llvm-lipo-14)"
+  exit 1
+fi
+if [ -z "$OBJDUMP" ]; then
+  echo "::error::no llvm-objdump found (need llvm-objdump or llvm-objdump-14)"
+  exit 1
+fi
 
 arch_info() {
-  if [ -n "$LIPO" ]; then "$LIPO" -info "$1" 2>&1; else echo "(no lipo; skip)"; fi
+  "$LIPO" -info "$1" 2>&1
 }
 
 # 1) 主 tweak
@@ -26,19 +34,17 @@ if [ ! -f "$DYLIB" ]; then echo "::error::missing dylib: $DYLIB"; exit 1; fi
 echo "=== dylib 架构 ==="
 AINFO=$(arch_info "$DYLIB")
 echo "$AINFO" | while IFS= read -r line; do echo "::notice::[ARCH] $line"; done
-# arm64e 校验：llvm-lipo 输出里带 "arm64e"；若工具不可用则跳过硬失败
-if [ -n "$LIPO" ] && ! echo "$AINFO" | grep -q "arm64e"; then
+# arm64e 校验：llvm-lipo 输出里必须带 "arm64e"，否则 A14 设备静默拒载
+if ! echo "$AINFO" | grep -q "arm64e"; then
   echo "::error::dylib missing arm64e slice — will NOT inject into A14 SpringBoard."
   exit 1
 fi
 # rpath 校验：llvm-objdump --macho -p 里查 /var/jb/usr/lib
-if [ -n "$OBJDUMP" ]; then
-  RPATHS=$("$OBJDUMP" --macho -p "$DYLIB" 2>/dev/null | grep -A1 "LC_RPATH" | grep "path " || true)
-  echo "::notice::[RPATH] $RPATHS"
-  if ! echo "$RPATHS" | grep -q "/var/jb/usr/lib"; then
-    echo "::error::dylib missing LC_RPATH /var/jb/usr/lib"
-    exit 1
-  fi
+RPATHS=$("$OBJDUMP" --macho -p "$DYLIB" 2>/dev/null | grep -A1 "LC_RPATH" | grep "path " || true)
+echo "::notice::[RPATH] $RPATHS"
+if ! echo "$RPATHS" | grep -q "/var/jb/usr/lib"; then
+  echo "::error::dylib missing LC_RPATH /var/jb/usr/lib"
+  exit 1
 fi
 cp "$DYLIB" "$DLIB_DIR/" || exit 1
 cp "$ROOT/DesktopDarkMask.plist" "$DLIB_DIR/" || exit 1

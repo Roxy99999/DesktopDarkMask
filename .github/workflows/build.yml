@@ -7,7 +7,8 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # 固定到已知的 22.04 软件源，避免 latest 滚动到新版本后 apt 源行为变化
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -15,23 +16,41 @@ jobs:
       - name: Install build tools (Linux)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm ldid dpkg-dev binutils git curl build-essential flex bzip2 libxml2-dev
-          # Ubuntu 的 llvm 提供 llvm-lipo / llvm-objdump；做 macOS 工具名的软链供 assemble.sh 使用
-          sudo ln -sf "$(command -v llvm-lipo)" /usr/local/bin/lipo || true
+          sudo apt-get install -y --no-install-recommends \
+            build-essential fakeroot rsync curl perl zip git ca-certificates \
+            libxml2-dev xz-utils llvm llvm-14-tools clang dpkg-dev binutils
           echo "clang=$(clang --version | head -1)"
-          echo "llvm-lipo=$(llvm-lipo --version | head -1 2>/dev/null || echo missing)"
+          echo "llvm-lipo=$(command -v llvm-lipo || command -v llvm-lipo-14 || echo missing)"
+          echo "llvm-objdump=$(command -v llvm-objdump || command -v llvm-objdump-14 || echo missing)"
 
-      - name: Install Theos + iOS SDK (Linux cross-compile)
+      # Ubuntu 源里没有 ldid；直接装 Procursus 预编译的 Linux 版，Theos 签名阶段需要它
+      - name: Install ldid
         run: |
-          git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          mkdir -p "$HOME/theos/sdks"
-          # theos/sdks 仓库含带私有符号 tbd 的 SDK；只取 iPhoneOS15.6（适配 iOS 15.4.1 目标）
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/theos-sdk-repo"
-          cd "$HOME/theos-sdk-repo"
-          git sparse-checkout set iPhoneOS15.6.sdk
-          cp -R iPhoneOS15.6.sdk "$HOME/theos/sdks/"
-          echo "SDK dirs: $(ls "$HOME/theos/sdks")"
+          curl -fsSL -o "$RUNNER_TEMP/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
+          sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
+          ldid -h 2>&1 | head -3 || true
+
+      - name: Install Theos + iOS toolchain + SDK
+        run: |
+          set -o pipefail
+          export THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+
+          mkdir -p "$THEOS/toolchain"
+          ARCH=$(uname -m)
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-$ARCH.tar.xz" \
+            | tar -xJ -C "$THEOS/toolchain"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          echo "toolchain=$THEOS/toolchain/linux/iphone/bin/clang"
+
+          mkdir -p "$THEOS/sdks"
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS15.6.sdk
+          cp -R "$RUNNER_TEMP/theos-sdks/iPhoneOS15.6.sdk" "$THEOS/sdks/"
+          echo "SDK dirs: $(ls "$THEOS/sdks" | tr '\n' ' ')"
 
       - name: Compile tweak and prefs
         run: |
@@ -39,7 +58,8 @@ jobs:
           echo "::notice::[SDK] theos_sdks=$(ls "$THEOS/sdks" 2>/dev/null | tr '\n' ' ')"
           make clean || true
           if ! make THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee compile.log; then
-            grep -iE "error:|undefined|symbol|ld:|clang:|referenced from|note:|isysroot" compile.log | head -30 | while IFS= read -r line; do echo "::error::[ERR] $line"; done
+            grep -iE "error:|undefined|symbol|ld:|clang:|referenced from|note:|isysroot" compile.log \
+              | head -30 | while IFS= read -r line; do echo "::error::[ERR] $line"; done
             exit 1
           fi
           echo "::notice::[ARTIFACTS] $(find .theos/obj -name 'DesktopDarkMask*.dylib' -o -name 'DesktopDarkMaskPrefs' 2>/dev/null | tr '\n' ' ')"
