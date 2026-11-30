@@ -17,6 +17,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <string.h>
 
 static NSString *const kDomain = @"com.roxy.desktopdarkmask";
 static BOOL ddmEnabled = YES;
@@ -227,10 +228,31 @@ static id DDMSafeIvarValue(id obj, const char *name) {
     Class cls = object_getClass(obj);
     while (cls) {
         Ivar iv = class_getInstanceVariable(cls, name);
-        if (iv) return object_getIvar(obj, iv);
+        if (iv) {
+            // 只把「对象类型」ivar 当 id 读；若 iOS 15 把它改成基本类型，
+            // object_getIvar 会把标量当指针返回，后续 isKindOfClass 直接崩。
+            const char *type = ivar_getTypeEncoding(iv);
+            if (!type || type[0] != '@') return nil;
+            return object_getIvar(obj, iv);
+        }
         cls = class_getSuperclass(cls);
     }
     return nil;
+}
+
+// 运行时校验 setBrightness: 的真实签名：
+// 必须存在且是 void + double 参数（编码 "v@:d"）。
+// 若方法不存在，Logos 的 %orig 会调到不存在的 IMP；
+// 若参数是 float（"v@:f"），读 double 寄存器会拿到垃圾值。两种情况都会让
+// SpringBoard 崩溃进安全模式，所以不满足就整组跳过 hook。
+static BOOL DDMHasValidBrightnessSetter(Class cls) {
+    if (!cls) return NO;
+    Method m = class_getInstanceMethod(cls, @selector(setBrightness:));
+    if (!m) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc) return NO;
+    // 编码形如 v@:d —— 返回 void，第 4 位是 double 参数
+    return enc[0] == 'v' && strchr(enc, 'd') != NULL;
 }
 
 %group DDMSearchBackdrop
@@ -301,8 +323,11 @@ static id DDMSafeIvarValue(id obj, const char *name) {
         }
     }
 
-    // 下拉搜索压黑层：两个类都存在才 hook，避免旧系统安全模式。
-    if (objc_getClass("SBDarkeningImageView") && objc_getClass("SBSearchBackdropView")) {
+    // 下拉搜索压黑层：类存在 + setBrightness: 签名确认为 double 才 hook。
+    // 任一不满足就整组跳过，宁可这一处不生效，也不能让 SpringBoard 进安全模式。
+    Class darkCls = objc_getClass("SBDarkeningImageView");
+    Class searchCls = objc_getClass("SBSearchBackdropView");
+    if (darkCls && searchCls && DDMHasValidBrightnessSetter(darkCls)) {
         %init(DDMSearchBackdrop);
     }
 }
