@@ -39,17 +39,16 @@ extern char **environ;
 }
 
 - (void)doRespring {
+    // 越狱下设置 App 也是 mobile 用户，有权直接 kill SpringBoard。
+    // iOS SDK 里 system() 不可用，改用 posix_spawn 调 killall。
     char * const argv[] = { "killall", "-9", "SpringBoard", NULL };
     const char *paths[] = { "/var/jb/usr/bin/killall", "/usr/bin/killall", NULL };
     for (int i = 0; paths[i] != NULL; i++) {
         if (access(paths[i], X_OK) != 0) continue;
         pid_t pid = -1;
-        if (posix_spawn(&pid, paths[i], NULL, NULL, argv, environ) == 0) {
-            return;
-        }
+        posix_spawn(&pid, paths[i], NULL, NULL, argv, environ);
+        break;
     }
-    // 兜底：直接 system()（rootless 下 SpringBoard 属 mobile 用户，无需提权）
-    system("killall -9 SpringBoard");
 }
 
 // 「关注插件作者」：先试酷安 App，失败回退浏览器
