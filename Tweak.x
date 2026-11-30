@@ -221,7 +221,6 @@ static double DDMBrightnessTransform(double systemBrightness) {
 // 不用父链判断——setBrightness: 常在初始化（尚未入父链）时就被调用。
 static char kDDMIsSearchDarkeningKey;
 static char kDDMSystemBrightnessKey;
-static char kDDMAppliedOnceKey;
 
 static id DDMSafeIvarValue(id obj, const char *name) {
     if (!obj) return nil;

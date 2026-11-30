@@ -32,15 +32,17 @@
 - 递归改写 description 里的 `tintAlpha`，不限层级，`blurRadius` 等模糊参数原样透传。
 - 按 recipe 名白名单匹配（`homeScreenOverlay` / `folderExpandedBackgroundHome` / `knowledge` 系），不碰控制中心 / 通知中心 / Dock / 锁屏。
 - CoreMaterial 的两种 init 签名（4 参数 / 3 参数）同时 hook，并覆盖 `descendantDescriptions`，避免漏掉下拉搜索的 descendant recipe。
-- 下拉搜索的压黑层是 `SBDarkeningImageView.brightness`（通过 `kCAFilterColorBrightness` 压暗，负值=压暗、0=不压暗），跟 recipe/tintAlpha 无关——这是 v1.0.1 不生效的根因。v1.0.2 改 hook 它的 `setBrightness:`，以系统原值为锚点分段映射（50% 原样 / 100%→0 / 0%→-1）；用 `SBSearchBackdropView` 布局时打标记限定实例，不误伤主屏常态/负一屏/Widget 的同类 view。
+- 下拉搜索的压黑层是 `SBDarkeningImageView.brightness`（通过 `kCAFilterColorBrightness` 压暗，负值=压暗、0=不压暗），跟 recipe/tintAlpha 无关——这是 v1.0.1 不生效的根因。v1.0.3 改 hook 它的 `setBrightness:`，以系统原值为锚点分段映射（50% 原样 / 100%→0 / 0%→-1）；用 `SBSearchBackdropView` 布局时只读 ivar 打标记限定实例，不误伤主屏常态/负一屏/Widget 的同类 view。
+- v1.0.3 修复安全模式：移除了签名靠推断的 `SBUIController setHomeScreenDimmingAlpha:behaviorMode:completion:` hook，也不再对 `backgroundView` 发消息或主动回调 `brightness`（不同 iOS 版本上方法/参数类型可能不同，直接调用会让 SpringBoard 崩溃）。
 
 ## 编译
 
-GitHub Actions 云编译（macos-latest + Theos）。本地需 Theos 与 iOS SDK：
+GitHub Actions 云编译（ubuntu-22.04 + Theos 交叉编译）。本地需 Theos 与 iOS SDK：
 
 ```bash
 make THEOS_PACKAGE_SCHEME=rootless
-bash assemble.sh
+bash assemble.sh       # macOS
+bash assemble_linux.sh # Linux
 ```
 
 产物 `DesktopDarkMask.deb` 为 rootless 包，主 dylib 与设置 bundle 均为 arm64 + arm64e 双架构。
