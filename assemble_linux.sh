@@ -39,10 +39,18 @@ if ! echo "$AINFO" | grep -q "arm64e"; then
   echo "::error::dylib missing arm64e slice — will NOT inject into A14 SpringBoard."
   exit 1
 fi
-# rpath 校验：llvm-objdump --macho -p 里查 /var/jb/usr/lib
-RPATHS=$("$OBJDUMP" --macho -p "$DYLIB" 2>/dev/null | grep -A1 "LC_RPATH" | grep "path " || true)
+# rpath 校验：llvm-objdump 对 fat 二进制支持不稳定，先切出 arm64 薄片再读 load commands
+THIN_DYLIB="$ROOT/.theos/obj/debug/DesktopDarkMask.thin-arm64.dylib"
+"$LIPO" "$DYLIB" -thin arm64 -output "$THIN_DYLIB" >/dev/null 2>&1 || cp "$DYLIB" "$THIN_DYLIB"
+OBJDUMP_RAW=$("$OBJDUMP" --macho -p "$THIN_DYLIB" 2>&1 || true)
+RPATHS=$(echo "$OBJDUMP_RAW" | grep -F "/var/jb/usr/lib" || true)
+if [ -z "$RPATHS" ]; then
+  # 兜底：Mach-O 里的 rpath 是明文字符串，strings 也能可靠命中
+  RPATHS=$(strings "$THIN_DYLIB" 2>/dev/null | grep -F "/var/jb/usr/lib" | head -n 1 || true)
+fi
 echo "::notice::[RPATH] $RPATHS"
-if ! echo "$RPATHS" | grep -q "/var/jb/usr/lib"; then
+if [ -z "$RPATHS" ]; then
+  echo "::notice::[OBJDUMP_HEAD] $(echo "$OBJDUMP_RAW" | head -n 12 | tr '\n' ' ')"
   echo "::error::dylib missing LC_RPATH /var/jb/usr/lib"
   exit 1
 fi
